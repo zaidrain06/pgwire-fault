@@ -1,0 +1,13 @@
+[package]
+name = "pgwire-fault-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Deterministic PostgreSQL v3 wire protocol codec, SQLSTATE fault injector, and connection-pool retry simulator"
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+proptest = "1.5"

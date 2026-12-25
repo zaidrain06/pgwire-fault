@@ -1,0 +1,14 @@
+[package]
+name = "pgwire-fault-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Raw WebAssembly FFI exports for pgwire-fault-core wire-frame & pool retry simulator"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pgwire-fault-core = { path = "../pgwire-fault-core" }
+serde_json.workspace = true

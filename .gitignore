@@ -1,0 +1,5 @@
+/target
+/docs/node_modules
+/docs/dist
+/docs/public/*.wasm
+*.DS_Store

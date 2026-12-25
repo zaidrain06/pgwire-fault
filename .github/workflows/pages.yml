@@ -1,0 +1,54 @@
+name: Deploy WASM Wire Simulator
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Compile Rust WASM & Build Wire Simulator
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: docs/package-lock.json
+      - name: Compile pgwire-fault-wasm
+        run: |
+          cargo build --release -p pgwire-fault-wasm --target wasm32-unknown-unknown
+          mkdir -p docs/public
+          cp target/wasm32-unknown-unknown/release/pgwire_fault_wasm.wasm docs/public/pgwire_fault_wasm.wasm
+      - name: Build Simulator Frontend
+        working-directory: docs
+        run: |
+          npm ci
+          npm run lint
+          npm run build
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

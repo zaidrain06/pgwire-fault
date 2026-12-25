@@ -1,2 +1,49 @@
 # pgwire-fault
-Async Rust + Tokio L7 PostgreSQL v3 wire-protocol (pgwire) chaos proxy &amp; connection-pool retry resilience simulator (CLI Proxy + Live WebAssembly Wire-Frame Simulator)
+
+**Async Rust + Tokio L7 PostgreSQL v3 wire-protocol (`pgwire`) chaos proxy and deterministic connection-pool retry resilience simulator (CLI Proxy + Live WebAssembly Wire-Frame Simulator).**
+
+- **Live WebAssembly `pgwire` v3 Frame & Pool Retry Simulator:** [https://zaidrain06.github.io/pgwire-fault/](https://zaidrain06.github.io/pgwire-fault/)
+- **PostgreSQL Systems Engineering Suite:**
+  - Migration-Time (`Go`): [pglockvet](https://github.com/zaidrain06/pglockvet) — Catalog-aware DDL lock-queue impact analyzer
+  - Storage-Time (`Rust`): [pgwalvet](https://github.com/zaidrain06/pgwalvet) — Binary 8KB heap page, FNV-1a checksum, MVCC & WAL CRC-32C inspector
+  - Runtime / Wire-Time (`Rust` + `Tokio`): **pgwire-fault** — L7 `pgwire` v3 SQLSTATE fault injection & pool resilience proxy
+
+---
+
+## What `pgwire-fault` Solves
+
+Most backend services claim to handle PostgreSQL transient errors (`40001` `serialization_failure`, `40P01` `deadlock_detected`, `57P01` `admin_shutdown`, or mid-`COMMIT` TCP resets), yet fail in production because:
+1. Application code retries a single failed statement inside an aborted transaction without issuing `ROLLBACK`, immediately hitting `SQLSTATE 25P02` (`current transaction is aborted`).
+2. Naive L4 TCP proxies (`toxiproxy` / `iptables`) can only drop bytes; they cannot inject valid PostgreSQL v3 `ErrorResponse ('E')` + `ReadyForQuery ('Z')` frames onto an existing pooled connection or target specific SQL verbs (`UPDATE`, `SELECT ... FOR UPDATE`, `COMMIT`).
+
+`pgwire-fault` speaks the PostgreSQL v3 Frontend/Backend protocol directly (both Simple Query `'Q'` and Extended Query `'P'`/`'B'`/`'E'`/`'S'` batches), injects deterministic L7 faults while keeping connection framing synchronized, and compiles its core protocol engine (`pgwire-fault-core`) to WebAssembly for interactive browser simulation.
+
+## Fault Modes
+
+| Fault Mode | Wire Behavior | What It Verifies |
+| :--- | :--- | :--- |
+| **`pg_error` (`40001`, `40P01`, `57P01`, `53300`)** | Emits valid v3 `ErrorResponse ('E')` + `ReadyForQuery ('Z', 'I'\|'E')` without dropping the pooled socket (or closes after if `close_after: true`) | `pgx`, `tokio-postgres`, `SQLAlchemy`, `JDBC`, and `PgBouncer` transaction-retry & `ROLLBACK` hygiene |
+| **`drop_connection_at_commit`** | Drops TCP socket right as `COMMIT` arrives (`SQLSTATE 08006` ambiguous outcome) | Idempotency-key safety against duplicate writes/charges on retry |
+| **`split_tcp_packet`** | Fragments v3 frames into N-byte TCP chunks with configurable inter-chunk delay | Custom proxy/driver partial-frame reassembly robustness |
+| **`latency_jitter`** | Injects targeted L7 millisecond delay on matching SQL statements | Statement timeout (`57014`) & pool acquire starvation handling |
+
+## Quick Start
+
+```bash
+# Run L7 chaos proxy in front of PostgreSQL (:6543 -> :5432)
+pgwire-fault proxy \
+  --listen 127.0.0.1:6543 \
+  --upstream 127.0.0.1:5432 \
+  --policy ./examples/chaos_policy_40001.json
+```
+
+## Live PostgreSQL 16 End-to-End Verification
+
+Every CI push boots a real `postgres:16` service container and runs `tokio-postgres` through `pgwire-fault`:
+- Injects `SQLSTATE 40001` on the first parameterized Extended-Query `UPDATE` (`max_fires: 1`),
+- Verifies `ReadyForQuery ('Z')` synchronization so the retry `UPDATE` succeeds on the **exact same TCP socket**,
+- Fragments subsequent `SELECT` queries into 5-byte TCP segments and asserts exact balance consistency.
+
+## License
+
+MIT

@@ -1,0 +1,19 @@
+{
+  "rules": [
+    {
+      "id": "SERIALIZATION-FAILURE-ONCE",
+      "enabled": true,
+      "sql_contains": "UPDATE",
+      "target_verb": null,
+      "every_n": 1,
+      "max_fires": 1,
+      "action": {
+        "type": "pg_error",
+        "sqlstate": "40001",
+        "severity": "ERROR",
+        "message": "could not serialize access due to concurrent update",
+        "close_after": false
+      }
+    }
+  ]
+}

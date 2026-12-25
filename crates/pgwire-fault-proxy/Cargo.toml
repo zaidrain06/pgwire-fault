@@ -1,0 +1,24 @@
+[package]
+name = "pgwire-fault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Async Tokio L7 PostgreSQL pgwire v3 chaos & SQLSTATE fault-injection proxy"
+
+[lib]
+name = "pgwire_fault"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pgwire-fault"
+path = "src/main.rs"
+
+[dependencies]
+pgwire-fault-core = { path = "../pgwire-fault-core" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1.42", features = ["net", "io-util", "rt-multi-thread", "macros", "time", "sync", "signal"] }
+
+[dev-dependencies]
+tokio-postgres = "0.7"
