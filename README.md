@@ -3,6 +3,7 @@
 **Async Rust + Tokio L7 PostgreSQL v3 wire-protocol (`pgwire`) chaos proxy and deterministic connection-pool retry resilience simulator (CLI Proxy + Live WebAssembly Wire-Frame Simulator).**
 
 - **Live WebAssembly `pgwire` v3 Frame & Pool Retry Simulator:** [https://zaidrain06.github.io/pgwire-fault/](https://zaidrain06.github.io/pgwire-fault/)
+- **Architecture & Live PG 16.16 Chaos Benchmark (`1,250` Extended-Query TXs):** [https://zaidrain06.github.io/pgwire-fault.html](https://zaidrain06.github.io/pgwire-fault.html)
 - **PostgreSQL Systems Engineering Suite:**
   - Migration-Time (`Go`): [pglockvet](https://github.com/zaidrain06/pglockvet) — Catalog-aware DDL lock-queue impact analyzer
   - Storage-Time (`Rust`): [pgwalvet](https://github.com/zaidrain06/pgwalvet) — Binary 8KB heap page, FNV-1a checksum, MVCC & WAL CRC-32C inspector
@@ -43,6 +44,16 @@ Every CI push boots a real `postgres:16` service container and runs `tokio-postg
 - Injects `SQLSTATE 40001` on the first parameterized Extended-Query `UPDATE` (`max_fires: 1`),
 - Verifies `ReadyForQuery ('Z')` synchronization so the retry `UPDATE` succeeds on the **exact same TCP socket**,
 - Fragments subsequent `SELECT` queries into 5-byte TCP segments and asserts exact balance consistency.
+
+### Empirical Chaos Matrix (1,250 Extended-Query Transactions vs. Live PostgreSQL 16.16)
+
+| Scenario (`250` `BEGIN -> UPDATE -> COMMIT` TXs) | Committed / Failed | Retries / Reconnects | Latency (`p50 / p99`) | Post-Chaos Socket Sync |
+| :--- | :--- | :--- | :--- | :--- |
+| 1. Baseline L7 Passthrough (`0` faults) | `250 / 0` (`100%`) | `0 / 0` | `0.28 ms / 1.25 ms` | **`true` (Healthy)** |
+| 2. `20%` `SQLSTATE 40001` — Naive Client (`0` retries) | `200 / 50` (`80%`) | `0 / 0` | `0.27 ms / 0.79 ms` | **`true` (Healthy)** |
+| 3. `20%` `SQLSTATE 40001` — Same-Socket Bounded Retry (max 3) | **`250 / 0` (`100%`)** | `62` retries / **`0` reconnects** | `0.69 ms / 3.69 ms` | **`true` (Healthy)** |
+| 4. `SQLSTATE 57P01` `admin_shutdown` + Socket Close | **`250 / 0` (`100%`)** | `10` retries / `10` reconnects | `0.42 ms / 6.71 ms` | **`true` (Healthy)** |
+| 5. Continuous 5-Byte TCP Packet Fragmentation (`250` batches) | **`250 / 0` (`100%`)** | `0 / 0` | `0.47 ms / 1.52 ms` | **`true` (Healthy)** |
 
 ## License
 
