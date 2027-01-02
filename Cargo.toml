@@ -10,6 +10,7 @@ members = [
 version = "0.3.0"
 edition = "2021"
 license = "MIT"
+homepage = "https://zaidrain06.github.io/pgwire-fault/"
 repository = "https://github.com/zaidrain06/pgwire-fault"
 
 [workspace.dependencies]

@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords = ["postgresql", "pgwire", "chaos-engineering", "pgbouncer", "proxy"]
+categories = ["database", "network-programming", "development-tools::testing"]
 description = "Async Tokio L7 PostgreSQL pgwire v3 chaos & SQLSTATE fault-injection proxy"
 
 [lib]
@@ -15,7 +19,7 @@ name = "pgwire-fault"
 path = "src/main.rs"
 
 [dependencies]
-pgwire-fault-core = { path = "../pgwire-fault-core" }
+pgwire-fault-core = { version = "0.3.0", path = "../pgwire-fault-core" }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1.42", features = ["net", "io-util", "rt-multi-thread", "macros", "time", "sync", "signal"] }

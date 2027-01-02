@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/pgwire-fault-core"
+readme = "../../README.md"
+keywords = ["postgresql", "pgwire", "chaos-engineering", "pgbouncer", "proxy"]
+categories = ["database", "network-programming", "development-tools::testing"]
 description = "Deterministic PostgreSQL v3 wire protocol codec, SQLSTATE fault injector, and connection-pool retry simulator"
 
 [dependencies]

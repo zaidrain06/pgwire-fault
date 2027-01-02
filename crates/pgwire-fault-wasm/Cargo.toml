@@ -1,4 +1,5 @@
 [package]
+publish = false
 name = "pgwire-fault-wasm"
 version.workspace = true
 edition.workspace = true
