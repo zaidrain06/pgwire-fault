@@ -14,6 +14,10 @@ pub enum SqlVerb {
     Insert,
     Update,
     Delete,
+    Prepare,
+    ExecutePrepared,
+    Deallocate,
+    SetSession,
     Other,
 }
 
@@ -49,6 +53,17 @@ impl SqlVerb {
             "INSERT" => Self::Insert,
             "UPDATE" => Self::Update,
             "DELETE" => Self::Delete,
+            "PREPARE" => Self::Prepare,
+            "EXECUTE" => Self::ExecutePrepared,
+            "DEALLOCATE" => Self::Deallocate,
+            "SET" => {
+                let rest = upper.strip_prefix("SET").unwrap_or("").trim_start();
+                if rest.starts_with("LOCAL ") || rest.starts_with("TRANSACTION ") {
+                    Self::Other
+                } else {
+                    Self::SetSession
+                }
+            }
             _ => Self::Other,
         }
     }
@@ -71,6 +86,10 @@ pub enum FaultAction {
         inter_chunk_delay_ms: u64,
     },
     DropConnectionAtCommit,
+    /// Simulates PgBouncer `pool_mode = transaction` rotating the backend PostgreSQL server connection
+    /// whenever a transaction returns to `Idle ('I')`: prepared statements parsed on an earlier backend
+    /// fail with `SQLSTATE 26000` (or `42P05`), and non-`SET LOCAL` session GUCs / advisory locks fail protocol lint (`WF004`).
+    PoolerBackendSwap,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,5 +166,13 @@ impl FaultPolicy {
             });
         }
         None
+    }
+}
+
+impl FaultPolicy {
+    pub fn has_pooler_backend_swap(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|r| r.enabled && matches!(r.action, FaultAction::PoolerBackendSwap))
     }
 }

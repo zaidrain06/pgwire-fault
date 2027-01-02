@@ -34,6 +34,30 @@ interface Scenario {
 
 const SCENARIOS: Scenario[] = [
   {
+    id: 'pgbouncer_26000',
+    titleEn: 'PgBouncer Transaction-Pooling Prepared Statement Collision (SQLSTATE 26000)',
+    titleTr: 'PgBouncer Transaction-Pooling Prepared Statement Çakışması (SQLSTATE 26000)',
+    descEn: 'Rotates backend PostgreSQL connection on ReadyForQuery(I); catches named PREPARE/Bind breaking with 26000.',
+    descTr: 'ReadyForQuery(I) sınırında arka uç sunucuyu değiştirir; isimli PREPARE/Bind kullanımında 26000 hatasını yakalar.',
+    sql: [
+      'PREPARE get_order AS SELECT id, status, cents FROM orders WHERE id = $1',
+      'BEGIN',
+      'EXECUTE get_order(1042)',
+      'COMMIT',
+    ].join('\n'),
+    rules: [
+      {
+        id: 'PGBOUNCER-TX-SWAP',
+        enabled: true,
+        sql_contains: '',
+        target_verb: null,
+        every_n: 1,
+        max_fires: 0,
+        action: { type: 'pooler_backend_swap' },
+      },
+    ],
+  },
+  {
     id: 'ser_40001',
     titleEn: 'SQLSTATE 40001 Serialization Failure + Unit-of-Work Replay',
     titleTr: 'SQLSTATE 40001 Serialization Hatası & Transaction Tekrarı',
@@ -213,7 +237,7 @@ export default function App() {
               <div className="flex items-center gap-2.5">
                 <h1 className="font-mono text-xl font-bold tracking-tight text-white">pgwire-fault</h1>
                 <span className="rounded-full bg-sky-500/15 px-2.5 py-0.5 font-mono text-xs font-medium text-sky-300 ring-1 ring-sky-500/30">
-                  v0.2.0 · Rust Tokio + WASM
+                  v0.3.0 · Rust Tokio + WASM
                 </span>
               </div>
               <p className="text-xs text-slate-400">

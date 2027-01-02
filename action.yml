@@ -20,7 +20,7 @@ inputs:
   version:
     description: 'Release version tag (vX.Y.Z or latest)'
     required: false
-    default: 'v0.2.0'
+    default: 'v0.3.0'
 
 outputs:
   exit-code:

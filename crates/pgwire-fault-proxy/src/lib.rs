@@ -124,6 +124,9 @@ pub async fn handle_connection(
         }
     });
 
+    let pooler_swap_enabled = state.policy.has_pooler_backend_swap();
+    let mut backend_generation: u64 = 1;
+    let mut prepared_generations: HashMap<String, u64> = HashMap::new();
     let mut expect_startup = true;
     let mut tx_status = TxStatus::Idle;
     let mut prepared_statements: HashMap<String, String> = HashMap::new();
@@ -133,6 +136,7 @@ pub async fn handle_connection(
     // discards the whole extended batch cleanly instead of leaving partial Parse/Bind state on upstream!
     let mut extended_batch_bytes = Vec::<u8>::new();
     let mut extended_batch_sql: Option<String> = None;
+    let mut extended_batch_missing_stmt: Option<String> = None;
 
     loop {
         let n = match c_read.read(&mut read_buf).await {
@@ -174,7 +178,39 @@ pub async fn handle_connection(
                     let _ = reply_tx.send(vec![b'N']).await;
                 }
                 PgFrameKind::SimpleQuery { sql } => {
+                    if pooler_swap_enabled && SqlVerb::classify(sql) == SqlVerb::SetSession {
+                        state
+                            .metrics
+                            .faults_injected
+                            .fetch_add(1, Ordering::Relaxed);
+                        if tx_status == TxStatus::InTransaction {
+                            tx_status = TxStatus::FailedTransaction;
+                        }
+                        observed_backend_tx.store(tx_status.as_byte(), Ordering::Relaxed);
+                        let mut pkt = build_error_response(
+                            "ERROR",
+                            "0A000",
+                            "session-level SET leaks across PgBouncer transaction pooling (use SET LOCAL)",
+                            Some("Injected by pgwire-fault PoolerBackendSwap (WF004)"),
+                        );
+                        pkt.extend_from_slice(&build_ready_for_query(tx_status));
+                        let _ = reply_tx.send(pkt).await;
+                        continue;
+                    }
                     if let Some(dec) = state.evaluate_sql(sql) {
+                        if matches!(dec.action, FaultAction::PoolerBackendSwap) {
+                            update_tx_estimate(sql, &mut tx_status);
+                            observed_backend_tx.store(tx_status.as_byte(), Ordering::Relaxed);
+                            if tx_status == TxStatus::Idle {
+                                backend_generation += 1;
+                            }
+                            state
+                                .metrics
+                                .frames_forwarded
+                                .fetch_add(1, Ordering::Relaxed);
+                            u_write.write_all(raw_frame).await?;
+                            continue;
+                        }
                         state
                             .metrics
                             .faults_injected
@@ -196,6 +232,9 @@ pub async fn handle_connection(
                     }
                     update_tx_estimate(sql, &mut tx_status);
                     observed_backend_tx.store(tx_status.as_byte(), Ordering::Relaxed);
+                    if pooler_swap_enabled && tx_status == TxStatus::Idle {
+                        backend_generation += 1;
+                    }
                     state
                         .metrics
                         .frames_forwarded
@@ -203,6 +242,9 @@ pub async fn handle_connection(
                     u_write.write_all(raw_frame).await?;
                 }
                 PgFrameKind::Parse { statement, sql } => {
+                    if !statement.is_empty() {
+                        prepared_generations.insert(statement.clone(), backend_generation);
+                    }
                     if !sql.is_empty() {
                         if !statement.is_empty() {
                             prepared_statements.insert(statement.clone(), sql.clone());
@@ -212,6 +254,12 @@ pub async fn handle_connection(
                     extended_batch_bytes.extend_from_slice(raw_frame);
                 }
                 PgFrameKind::Bind { statement, .. } => {
+                    if pooler_swap_enabled
+                        && !statement.is_empty()
+                        && prepared_generations.get(statement) != Some(&backend_generation)
+                    {
+                        extended_batch_missing_stmt = Some(statement.clone());
+                    }
                     if extended_batch_sql.is_none() && !statement.is_empty() {
                         if let Some(cached_sql) = prepared_statements.get(statement) {
                             extended_batch_sql = Some(cached_sql.clone());
@@ -229,29 +277,57 @@ pub async fn handle_connection(
                     extended_batch_bytes.extend_from_slice(raw_frame);
                     let batch = std::mem::take(&mut extended_batch_bytes);
                     let sql_candidate = extended_batch_sql.take().unwrap_or_default();
+                    if let Some(missing_stmt) = extended_batch_missing_stmt.take() {
+                        state
+                            .metrics
+                            .faults_injected
+                            .fetch_add(1, Ordering::Relaxed);
+                        if tx_status == TxStatus::InTransaction {
+                            tx_status = TxStatus::FailedTransaction;
+                        }
+                        observed_backend_tx.store(tx_status.as_byte(), Ordering::Relaxed);
+                        let msg = format!(
+                            "prepared statement \"{}\" does not exist (PgBouncer rotated backend to slot #{})",
+                            missing_stmt, backend_generation
+                        );
+                        let mut pkt = build_error_response(
+                            "ERROR",
+                            "26000",
+                            &msg,
+                            Some("Injected by pgwire-fault PoolerBackendSwap (WF004)"),
+                        );
+                        pkt.extend_from_slice(&build_ready_for_query(tx_status));
+                        let _ = reply_tx.send(pkt).await;
+                        continue;
+                    }
                     if !sql_candidate.is_empty() {
                         if let Some(dec) = state.evaluate_sql(&sql_candidate) {
-                            state
-                                .metrics
-                                .faults_injected
-                                .fetch_add(1, Ordering::Relaxed);
-                            let should_close = apply_fault_action(
-                                &dec.action,
-                                &batch,
-                                &mut tx_status,
-                                &mut u_write,
-                                &reply_tx,
-                            )
-                            .await?;
-                            observed_backend_tx.store(tx_status.as_byte(), Ordering::Relaxed);
-                            if should_close {
-                                close_now = true;
-                                break;
+                            if !matches!(dec.action, FaultAction::PoolerBackendSwap) {
+                                state
+                                    .metrics
+                                    .faults_injected
+                                    .fetch_add(1, Ordering::Relaxed);
+                                let should_close = apply_fault_action(
+                                    &dec.action,
+                                    &batch,
+                                    &mut tx_status,
+                                    &mut u_write,
+                                    &reply_tx,
+                                )
+                                .await?;
+                                observed_backend_tx.store(tx_status.as_byte(), Ordering::Relaxed);
+                                if should_close {
+                                    close_now = true;
+                                    break;
+                                }
+                                continue;
                             }
-                            continue;
                         }
                         update_tx_estimate(&sql_candidate, &mut tx_status);
                         observed_backend_tx.store(tx_status.as_byte(), Ordering::Relaxed);
+                    }
+                    if pooler_swap_enabled && tx_status == TxStatus::Idle {
+                        backend_generation += 1;
                     }
                     state
                         .metrics
@@ -341,5 +417,9 @@ async fn apply_fault_action(
             Ok(false)
         }
         FaultAction::DropConnectionAtCommit => Ok(true),
+        FaultAction::PoolerBackendSwap => {
+            u_write.write_all(raw_bytes).await?;
+            Ok(false)
+        }
     }
 }

@@ -10,7 +10,8 @@ export type FaultAction =
     }
   | { type: 'latency_jitter'; delay_ms: number }
   | { type: 'split_tcp_packet'; chunk_size: number; inter_chunk_delay_ms: number }
-  | { type: 'drop_connection_at_commit' };
+  | { type: 'drop_connection_at_commit' }
+  | { type: 'pooler_backend_swap' };
 
 export interface FaultRule {
   id: string;

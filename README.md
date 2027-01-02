@@ -33,6 +33,7 @@ Most backend services claim to handle PostgreSQL transient errors (`40001` `seri
 | **`drop_connection_at_commit`** | Drops TCP socket right as `COMMIT` arrives (`SQLSTATE 08006` ambiguous outcome) | Idempotency-key safety against duplicate writes/charges on retry |
 | **`split_tcp_packet`** | Fragments v3 frames into N-byte TCP chunks with configurable inter-chunk delay | Custom proxy/driver partial-frame reassembly robustness |
 | **`latency_jitter`** | Injects targeted L7 millisecond delay on matching SQL statements | Statement timeout (`57014`) & pool acquire starvation handling |
+| **`pooler_backend_swap`** | Rotates backend server generation on every `ReadyForQuery ('I')` transaction boundary (`PgBouncer pool_mode = transaction`), emitting `SQLSTATE 26000` / `42P05` on cross-transaction named `PREPARE` / `Bind` (`'B'`) and rejecting non-`SET LOCAL` session leaks (`WF004`) | `pgx` (`QueryExecMode`), `tokio-postgres`, `psycopg3`, `SQLAlchemy`, and `JDBC` (`prepareThreshold=0`) PgBouncer transaction-pooling compatibility |
 
 ## Quick Start
 
@@ -56,7 +57,7 @@ pgwire-fault simulate \
 
 ```yaml
 - name: Gate PostgreSQL Connection-Pool Retry Resilience
-  uses: zaidrain06/pgwire-fault@v0.2.0
+  uses: zaidrain06/pgwire-fault@v0.3.0
   with:
     config-file: examples/sim_tx_retry_40001.json
     sarif-file: pgwire-fault.sarif

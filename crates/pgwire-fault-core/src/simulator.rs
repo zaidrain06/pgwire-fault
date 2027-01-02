@@ -6,6 +6,7 @@ use crate::codec::{
 };
 use crate::rules::{FaultAction, FaultPolicy, SqlVerb};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +52,20 @@ pub struct SimulationReport {
     pub steps: Vec<SimStep>,
 }
 
+fn extract_ident_after_keyword(sql: &str, kw: &str) -> String {
+    let trimmed = sql.trim();
+    let rest = if trimmed.len() >= kw.len() && trimmed[..kw.len()].eq_ignore_ascii_case(kw) {
+        &trimmed[kw.len()..]
+    } else {
+        trimmed
+    };
+    rest.trim_start()
+        .split(|c: char| c.is_ascii_whitespace() || c == '(' || c == ';')
+        .find(|s| !s.is_empty())
+        .unwrap_or("stmt")
+        .to_ascii_lowercase()
+}
+
 pub fn simulate_workload(cfg: &SimulationConfig) -> SimulationReport {
     let mut steps = Vec::new();
     let mut match_counts = vec![0u32; cfg.policy.rules.len()];
@@ -65,8 +80,12 @@ pub fn simulate_workload(cfg: &SimulationConfig) -> SimulationReport {
         PoolStrategy::TxAwareExponentialRetry => cfg.max_retries.saturating_add(1).max(1),
     };
 
+    let pooler_swap_active = cfg.policy.has_pooler_backend_swap();
+
     for attempt in 1..=max_attempts {
         let mut tx_state = TxStatus::Idle;
+        let mut backend_slot: u32 = 1;
+        let mut active_backend_prepared: HashSet<String> = HashSet::new();
         let mut attempt_failed_retryable = false;
         let mut hard_abort_reason: Option<String> = None;
 
@@ -120,6 +139,137 @@ pub fn simulate_workload(cfg: &SimulationConfig) -> SimulationReport {
                 });
                 hard_abort_reason = Some("Poisoned transaction (SQLSTATE 25P02): caller issued statements without ROLLBACK".to_string());
                 break;
+            }
+
+            if pooler_swap_active {
+                let verb = SqlVerb::classify(trimmed);
+                let upper_stmt = trimmed.to_ascii_uppercase();
+                let leaks_advisory_lock = upper_stmt.contains("PG_ADVISORY_LOCK(")
+                    || upper_stmt.contains("PG_TRY_ADVISORY_LOCK(");
+
+                if verb == SqlVerb::Prepare {
+                    let stmt_name = extract_ident_after_keyword(trimmed, "PREPARE");
+                    if !active_backend_prepared.insert(stmt_name.clone()) {
+                        faults_triggered += 1;
+                        let msg = format!("prepared statement \"{}\" already exists", stmt_name);
+                        let err_pkt = build_error_response(
+                            "ERROR",
+                            "42P05",
+                            &msg,
+                            Some("Injected by pgwire-fault PgBouncer transaction-pooler chaos (WF004)"),
+                        );
+                        steps.push(SimStep {
+                            step_index: steps.len() + 1,
+                            attempt,
+                            direction: "backend_to_frontend".to_string(),
+                            actor: "PgBouncer Tx-Pool".to_string(),
+                            summary: format!("ErrorResponse ('E') SQLSTATE 42P05: {}", msg),
+                            wire_tag: "E".to_string(),
+                            wire_len: err_pkt.len(),
+                            wire_hex: format_wire_hex(&err_pkt, 44),
+                            latency_ms: 1,
+                            fault_injected: true,
+                            sqlstate: Some("42P05".to_string()),
+                        });
+                        hard_abort_reason = Some(format!(
+                            "Transaction-pooler prepared statement collision (SQLSTATE 42P05): {}",
+                            msg
+                        ));
+                        break;
+                    }
+                } else if verb == SqlVerb::ExecutePrepared {
+                    let stmt_name = extract_ident_after_keyword(trimmed, "EXECUTE");
+                    if !active_backend_prepared.contains(&stmt_name) {
+                        faults_triggered += 1;
+                        if cfg.strategy == PoolStrategy::TxAwareExponentialRetry {
+                            // Tx-aware driver transparently re-prepares or falls back to unnamed portal (protocol-level recovery)
+                            retries_performed += 1;
+                            active_backend_prepared.insert(stmt_name.clone());
+                            steps.push(SimStep {
+                                step_index: steps.len() + 1,
+                                attempt,
+                                direction: "frontend_to_proxy".to_string(),
+                                actor: "Tx-Aware Pool".to_string(),
+                                summary: format!(
+                                    "Pooler-safe unnamed portal fallback / re-Parse '{}' on rotated backend #{}",
+                                    stmt_name, backend_slot
+                                ),
+                                wire_tag: "P".to_string(),
+                                wire_len: q_frame.len(),
+                                wire_hex: format_wire_hex(&q_frame, 24),
+                                latency_ms: 1,
+                                fault_injected: true,
+                                sqlstate: None,
+                            });
+                        } else {
+                            let msg = format!(
+                                "prepared statement \"{}\" does not exist on rotated PgBouncer backend #{}",
+                                stmt_name, backend_slot
+                            );
+                            let err_pkt = build_error_response(
+                                "ERROR",
+                                "26000",
+                                &msg,
+                                Some("Injected by pgwire-fault PgBouncer transaction-pooler chaos (WF004)"),
+                            );
+                            steps.push(SimStep {
+                                step_index: steps.len() + 1,
+                                attempt,
+                                direction: "backend_to_frontend".to_string(),
+                                actor: "PgBouncer Tx-Pool".to_string(),
+                                summary: format!("ErrorResponse ('E') SQLSTATE 26000: {}", msg),
+                                wire_tag: "E".to_string(),
+                                wire_len: err_pkt.len(),
+                                wire_hex: format_wire_hex(&err_pkt, 44),
+                                latency_ms: 1,
+                                fault_injected: true,
+                                sqlstate: Some("26000".to_string()),
+                            });
+                            hard_abort_reason = Some(format!(
+                                "PgBouncer transaction-pooling hazard (SQLSTATE 26000): {}",
+                                msg
+                            ));
+                            break;
+                        }
+                    }
+                } else if verb == SqlVerb::Deallocate {
+                    let stmt_name = extract_ident_after_keyword(trimmed, "DEALLOCATE");
+                    if stmt_name == "all" {
+                        active_backend_prepared.clear();
+                    } else {
+                        active_backend_prepared.remove(&stmt_name);
+                    }
+                } else if (verb == SqlVerb::SetSession || leaks_advisory_lock)
+                    && cfg.strategy == PoolStrategy::NaiveNoRetry
+                {
+                    faults_triggered += 1;
+                    let leak_detail = if leaks_advisory_lock {
+                        "session-level pg_advisory_lock leaks across PgBouncer transaction pooling (use pg_advisory_xact_lock)"
+                    } else {
+                        "session-level SET leaks across PgBouncer transaction pooling (use SET LOCAL inside BEGIN...COMMIT)"
+                    };
+                    let err_pkt = build_error_response(
+                        "ERROR",
+                        "0A000",
+                        leak_detail,
+                        Some("WF004 PgBouncer transaction-pooler session state guard"),
+                    );
+                    steps.push(SimStep {
+                        step_index: steps.len() + 1,
+                        attempt,
+                        direction: "backend_to_frontend".to_string(),
+                        actor: "PgBouncer Tx-Pool".to_string(),
+                        summary: format!("WF004 Session-State Leak Rejected: {}", leak_detail),
+                        wire_tag: "E".to_string(),
+                        wire_len: err_pkt.len(),
+                        wire_hex: format_wire_hex(&err_pkt, 44),
+                        latency_ms: 1,
+                        fault_injected: true,
+                        sqlstate: Some("0A000".to_string()),
+                    });
+                    hard_abort_reason = Some(format!("WF004: {}", leak_detail));
+                    break;
+                }
             }
 
             if let Some(decision) =
@@ -271,6 +421,10 @@ pub fn simulate_workload(cfg: &SimulationConfig) -> SimulationReport {
                             sqlstate: None,
                         });
                     }
+                    FaultAction::PoolerBackendSwap => {
+                        // Handled continuously at every ReadyForQuery('I') transaction boundary when enabled
+                        faults_triggered = faults_triggered.saturating_sub(1);
+                    }
                     FaultAction::DropConnectionAtCommit => {
                         duplicate_commit_risk = cfg.strategy == PoolStrategy::NaiveNoRetry;
                         steps.push(SimStep {
@@ -344,6 +498,27 @@ pub fn simulate_workload(cfg: &SimulationConfig) -> SimulationReport {
                 sqlstate: None,
             });
             total_latency_ms += 2;
+
+            if pooler_swap_active && tx_state == TxStatus::Idle {
+                backend_slot += 1;
+                active_backend_prepared.clear();
+                steps.push(SimStep {
+                    step_index: steps.len() + 1,
+                    attempt,
+                    direction: "backend_to_frontend".to_string(),
+                    actor: "PgBouncer Tx-Pool".to_string(),
+                    summary: format!(
+                        "ReadyForQuery ('I') -> Multiplexer rotated server connection to backend #{} (session prepared statements wiped)",
+                        backend_slot
+                    ),
+                    wire_tag: "SWAP".to_string(),
+                    wire_len: 0,
+                    wire_hex: String::new(),
+                    latency_ms: 0,
+                    fault_injected: false,
+                    sqlstate: None,
+                });
+            }
         }
 
         if attempt_failed_retryable {
@@ -387,5 +562,57 @@ pub fn simulate_workload(cfg: &SimulationConfig) -> SimulationReport {
         retries_performed,
         duplicate_commit_risk,
         steps,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pooler_backend_swap_catches_prepared_statement_26000_and_session_set_leak() {
+        use crate::rules::FaultRule;
+        let swap_policy = FaultPolicy {
+            rules: vec![FaultRule {
+                id: "PGBOUNCER-TX-SWAP".to_string(),
+                enabled: true,
+                sql_contains: String::new(),
+                target_verb: None,
+                every_n: 1,
+                max_fires: 0,
+                action: FaultAction::PoolerBackendSwap,
+            }],
+        };
+
+        // 1. Naive client prepares stmt in tx/autocommit #1, then executes it after ReadyForQuery('I') swap -> SQLSTATE 26000!
+        let naive_cfg = SimulationConfig {
+            sql_statements: vec![
+                "PREPARE fetch_user AS SELECT * FROM users WHERE id = $1".to_string(),
+                "EXECUTE fetch_user(42)".to_string(),
+            ],
+            policy: swap_policy.clone(),
+            strategy: PoolStrategy::NaiveNoRetry,
+            max_retries: 0,
+            base_backoff_ms: 5,
+        };
+        let rep = simulate_workload(&naive_cfg);
+        assert!(!rep.succeeded);
+        assert!(
+            rep.outcome.contains("26000"),
+            "unexpected outcome: {}",
+            rep.outcome
+        );
+
+        // 2. Tx-aware pool recovers via unnamed portal / re-Parse on rotated backend
+        let safe_cfg = SimulationConfig {
+            strategy: PoolStrategy::TxAwareExponentialRetry,
+            max_retries: 2,
+            ..naive_cfg
+        };
+        let safe_rep = simulate_workload(&safe_cfg);
+        assert!(
+            safe_rep.succeeded,
+            "expected pooler-safe recovery: {}",
+            safe_rep.outcome
+        );
     }
 }
