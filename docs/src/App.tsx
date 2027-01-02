@@ -213,7 +213,7 @@ export default function App() {
               <div className="flex items-center gap-2.5">
                 <h1 className="font-mono text-xl font-bold tracking-tight text-white">pgwire-fault</h1>
                 <span className="rounded-full bg-sky-500/15 px-2.5 py-0.5 font-mono text-xs font-medium text-sky-300 ring-1 ring-sky-500/30">
-                  v0.1.0 · Rust Tokio + WASM
+                  v0.2.0 · Rust Tokio + WASM
                 </span>
               </div>
               <p className="text-xs text-slate-400">

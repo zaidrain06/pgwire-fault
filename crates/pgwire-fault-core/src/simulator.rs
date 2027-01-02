@@ -92,7 +92,10 @@ pub fn simulate_workload(cfg: &SimulationConfig) -> SimulationReport {
             total_latency_ms += 1;
 
             if tx_state == TxStatus::FailedTransaction
-                && SqlVerb::classify(trimmed) != SqlVerb::Rollback
+                && !matches!(
+                    SqlVerb::classify(trimmed),
+                    SqlVerb::Rollback | SqlVerb::Savepoint
+                )
             {
                 let err_pkt = build_error_response(
                     "ERROR",
@@ -175,6 +178,7 @@ pub fn simulate_workload(cfg: &SimulationConfig) -> SimulationReport {
                             && retryable
                             && attempt < max_attempts
                         {
+                            let backoff_ms = cfg.base_backoff_ms * (1u64 << (attempt - 1));
                             if !close_after && tx_state == TxStatus::FailedTransaction {
                                 let rb = build_simple_query("ROLLBACK");
                                 steps.push(SimStep {
@@ -186,15 +190,37 @@ pub fn simulate_workload(cfg: &SimulationConfig) -> SimulationReport {
                                     wire_tag: "Q".to_string(),
                                     wire_len: rb.len(),
                                     wire_hex: format_wire_hex(&rb, 44),
-                                    latency_ms: cfg.base_backoff_ms * (1u64 << (attempt - 1)),
+                                    latency_ms: backoff_ms,
                                     fault_injected: false,
                                     sqlstate: None,
                                 });
-                                total_latency_ms += cfg.base_backoff_ms * (1u64 << (attempt - 1));
+                                total_latency_ms += backoff_ms;
+                            } else if close_after {
+                                steps.push(SimStep {
+                                    step_index: steps.len() + 1,
+                                    attempt,
+                                    direction: "frontend_to_proxy".to_string(),
+                                    actor: "Tx-Aware Pool".to_string(),
+                                    summary: "Discard closed socket + exponential backoff before acquiring fresh connection".to_string(),
+                                    wire_tag: "RECONN".to_string(),
+                                    wire_len: 0,
+                                    wire_hex: String::new(),
+                                    latency_ms: backoff_ms,
+                                    fault_injected: false,
+                                    sqlstate: None,
+                                });
+                                total_latency_ms += backoff_ms;
                             }
                             retries_performed += 1;
                             attempt_failed_retryable = true;
                             break;
+                        } else if cfg.strategy == PoolStrategy::NaiveNoRetry
+                            && !close_after
+                            && tx_state == TxStatus::FailedTransaction
+                        {
+                            // Naive client sends the next statement in BEGIN...COMMIT without ROLLBACK,
+                            // triggering PostgreSQL SQLSTATE 25P02 aborted-transaction poisoning!
+                            continue;
                         } else {
                             hard_abort_reason = Some(format!(
                                 "Unhandled SQLSTATE {} ({}) after {} attempt(s)",
@@ -295,6 +321,9 @@ pub fn simulate_workload(cfg: &SimulationConfig) -> SimulationReport {
             match SqlVerb::classify(trimmed) {
                 SqlVerb::Begin => tx_state = TxStatus::InTransaction,
                 SqlVerb::Commit | SqlVerb::Rollback => tx_state = TxStatus::Idle,
+                SqlVerb::Savepoint if tx_state == TxStatus::FailedTransaction => {
+                    tx_state = TxStatus::InTransaction;
+                }
                 _ => {}
             }
             let z = build_ready_for_query(tx_state);

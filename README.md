@@ -1,13 +1,19 @@
 # pgwire-fault
 
+[![CI](https://github.com/zaidrain06/pgwire-fault/actions/workflows/ci.yml/badge.svg)](https://github.com/zaidrain06/pgwire-fault/actions/workflows/ci.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/zaidrain06/pgwire-fault)](https://github.com/zaidrain06/pgwire-fault/releases)
+[![Live WASM Simulator](https://img.shields.io/badge/Live_WASM_Simulator-zaidrain06.github.io%2Fpgwire--fault-2563eb)](https://zaidrain06.github.io/pgwire-fault/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
+
 **Async Rust + Tokio L7 PostgreSQL v3 wire-protocol (`pgwire`) chaos proxy and deterministic connection-pool retry resilience simulator (CLI Proxy + Live WebAssembly Wire-Frame Simulator).**
 
 - **Live WebAssembly `pgwire` v3 Frame & Pool Retry Simulator:** [https://zaidrain06.github.io/pgwire-fault/](https://zaidrain06.github.io/pgwire-fault/)
 - **Architecture & Live PG 16.16 Chaos Benchmark (`1,250` Extended-Query TXs):** [https://zaidrain06.github.io/pgwire-fault.html](https://zaidrain06.github.io/pgwire-fault.html)
 - **PostgreSQL Systems Engineering Suite:**
-  - Migration-Time (`Go`): [pglockvet](https://github.com/zaidrain06/pglockvet) — Catalog-aware DDL lock-queue impact analyzer
-  - Storage-Time (`Rust`): [pgwalvet](https://github.com/zaidrain06/pgwalvet) — Binary 8KB heap page, FNV-1a checksum, MVCC & WAL CRC-32C inspector
-  - Runtime / Wire-Time (`Rust` + `Tokio`): **pgwire-fault** — L7 `pgwire` v3 SQLSTATE fault injection & pool resilience proxy
+  - Migration-Time (`Go`): [pglockvet](https://github.com/zaidrain06/pglockvet) - Catalog-aware DDL lock-queue & `pg_catalog` health auditor (`PG001-PG012`, `CAT001-CAT007`)
+  - Storage-Time (`Rust`): [pgwalvet](https://github.com/zaidrain06/pgwalvet) - Binary 8KB heap page, FNV-1a checksum, MVCC/HOT/XID wraparound & WAL CRC-32C inspector (`WV001-WV007`, `WV101-WV105`)
+  - Runtime / Wire-Time (`Rust` + `Tokio`): **pgwire-fault** - L7 `pgwire` v3 SQLSTATE fault injection, named prepared-statement interception & pool resilience proxy (`WF001-WF003` SARIF 2.1.0)
+  - Query-Time (`Rust`): [pgplanvet](https://github.com/zaidrain06/pgplanvet) - `EXPLAIN (ANALYZE, BUFFERS, WAL, FORMAT JSON)` execution tree & JIT/spill auditor (`PV001-PV010`)
 
 ---
 
@@ -32,10 +38,28 @@ Most backend services claim to handle PostgreSQL transient errors (`40001` `seri
 
 ```bash
 # Run L7 chaos proxy in front of PostgreSQL (:6543 -> :5432)
+# Handles SSLRequest + GSSENCRequest ('N' cleartext downgrade), Simple/Extended queries,
+# cached named prepared statements ('P'/'B'/'E'/'S'), and live backend ReadyForQuery ('Z') state sync
 pgwire-fault proxy \
   --listen 127.0.0.1:6543 \
   --upstream 127.0.0.1:5432 \
   --policy ./examples/chaos_policy_40001.json
+
+# Run deterministic offline pool-retry simulation and emit SARIF 2.1.0
+pgwire-fault simulate \
+  --config ./examples/sim_tx_retry_40001.json \
+  --format text \
+  --sarif-out pgwire-fault.sarif
+```
+
+### GitHub Action (`SARIF 2.1.0` Pool Retry Resilience Gate)
+
+```yaml
+- name: Gate PostgreSQL Connection-Pool Retry Resilience
+  uses: zaidrain06/pgwire-fault@v0.2.0
+  with:
+    config-file: examples/sim_tx_retry_40001.json
+    sarif-file: pgwire-fault.sarif
 ```
 
 ## Live PostgreSQL 16 End-to-End Verification

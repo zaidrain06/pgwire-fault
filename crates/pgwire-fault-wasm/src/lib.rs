@@ -55,3 +55,29 @@ pub unsafe extern "C" fn wasm_simulate(ptr: *const u8, len: usize) -> *mut u8 {
     std::mem::forget(owned);
     out_ptr
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasm_ffi_simulates_retry_workload_roundtrip() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let raw = std::fs::read(root.join("examples/sim_tx_retry_40001.json")).expect("sim json");
+        unsafe {
+            let in_ptr = wasm_alloc(raw.len());
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), in_ptr, raw.len());
+            let out_ptr = wasm_simulate(in_ptr, raw.len());
+            wasm_free(in_ptr, raw.len());
+
+            let out_len = wasm_last_len();
+            let out_cap = wasm_last_cap();
+            let bytes = std::slice::from_raw_parts(out_ptr, out_len);
+            let parsed: serde_json::Value = serde_json::from_slice(bytes).expect("valid json");
+            wasm_free(out_ptr, out_cap);
+
+            assert_eq!(parsed["succeeded"], true);
+            assert_eq!(parsed["retries_performed"], 1);
+        }
+    }
+}

@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const SSL_REQUEST_CODE: i32 = 80_877_103;
+pub const GSSENC_REQUEST_CODE: i32 = 80_877_104;
 pub const CANCEL_REQUEST_CODE: i32 = 80_877_102;
 pub const V3_PROTOCOL_NUMBER: i32 = 196_608; // 0x0003_0000
 
@@ -15,6 +16,15 @@ pub enum TxStatus {
 }
 
 impl TxStatus {
+    pub fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            b'I' => Some(Self::Idle),
+            b'T' => Some(Self::InTransaction),
+            b'E' => Some(Self::FailedTransaction),
+            _ => None,
+        }
+    }
+
     pub fn as_byte(self) -> u8 {
         match self {
             Self::Idle => b'I',
@@ -28,6 +38,7 @@ impl TxStatus {
 #[serde(rename_all = "snake_case")]
 pub enum PgFrameKind {
     SslRequest,
+    GssEncRequest,
     CancelRequest {
         pid: i32,
         secret_key: i32,
@@ -126,6 +137,9 @@ pub fn decode_frontend_frames(
             let kind = if code == SSL_REQUEST_CODE {
                 // After 'N' or TLS handshake, client sends actual StartupMessage next
                 PgFrameKind::SslRequest
+            } else if code == GSSENC_REQUEST_CODE {
+                // PostgreSQL 12+ libpq / psycopg3 / JDBC GSSAPI probe; decline with 'N' so StartupMessage follows
+                PgFrameKind::GssEncRequest
             } else if code == CANCEL_REQUEST_CODE && total >= 16 {
                 expect_startup = false;
                 let pid = i32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
@@ -292,4 +306,36 @@ pub fn build_ready_for_query(status: TxStatus) -> Vec<u8> {
     out.extend_from_slice(&5i32.to_be_bytes());
     out.push(status.as_byte());
     out
+}
+
+/// Scans a PostgreSQL backend packet buffer (`'R'`, `'S'`, `'C'`, `'D'`, `'E'`, `'Z'`, ...)
+/// and extracts the latest `ReadyForQuery ('Z', len=5, status='I'|'T'|'E')` transaction status,
+/// plus the leftover unconsumed tail bytes for streaming TCP reassembly.
+pub fn scan_backend_ready_for_query(buf: &[u8]) -> (Option<TxStatus>, usize) {
+    let mut cursor = 0usize;
+    let mut latest = None;
+    while cursor + 5 <= buf.len() {
+        let tag = buf[cursor];
+        let len = i32::from_be_bytes([
+            buf[cursor + 1],
+            buf[cursor + 2],
+            buf[cursor + 3],
+            buf[cursor + 4],
+        ]);
+        if !(4..=64 * 1024 * 1024).contains(&len) {
+            // Unaligned stream fallback (e.g. single-byte 'N'/'S' handshake response)
+            return (latest, buf.len());
+        }
+        let total = 1 + (len as usize);
+        if cursor + total > buf.len() {
+            break;
+        }
+        if tag == b'Z' && len == 5 {
+            if let Some(st) = TxStatus::from_byte(buf[cursor + 5]) {
+                latest = Some(st);
+            }
+        }
+        cursor += total;
+    }
+    (latest, cursor)
 }

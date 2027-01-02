@@ -4,10 +4,11 @@
 //! `ErrorResponse` (`40001`, `40P01`, `57P01`), latency jitter, split TCP packets, and mid-COMMIT drops.
 
 use pgwire_fault_core::{
-    build_error_response, build_ready_for_query, decode_frontend_frames, FaultAction, FaultPolicy,
-    PgFrameKind, SqlVerb, TxStatus,
+    build_error_response, build_ready_for_query, decode_frontend_frames,
+    scan_backend_ready_for_query, FaultAction, FaultPolicy, PgFrameKind, SqlVerb, TxStatus,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -90,10 +91,14 @@ pub async fn handle_connection(
         }
     });
 
-    // Upstream PostgreSQL -> client forwarder
+    let observed_backend_tx = Arc::new(AtomicU8::new(b'I'));
+    let observed_backend_tx_writer = Arc::clone(&observed_backend_tx);
+
+    // Upstream PostgreSQL -> client forwarder (also tracks real backend ReadyForQuery 'Z' state!)
     let reply_tx_up = reply_tx.clone();
     let upstream_reader = tokio::spawn(async move {
         let mut buf = vec![0u8; 16384];
+        let mut scan_buf = Vec::<u8>::with_capacity(16384);
         loop {
             match u_read.read(&mut buf).await {
                 Ok(0) | Err(_) => {
@@ -101,6 +106,16 @@ pub async fn handle_connection(
                     break;
                 }
                 Ok(n) => {
+                    scan_buf.extend_from_slice(&buf[..n]);
+                    let (maybe_tx, consumed) = scan_backend_ready_for_query(&scan_buf);
+                    if let Some(st) = maybe_tx {
+                        observed_backend_tx_writer.store(st.as_byte(), Ordering::Relaxed);
+                    }
+                    if consumed > 0 {
+                        scan_buf.drain(..consumed);
+                    } else if scan_buf.len() > 65536 {
+                        scan_buf.clear();
+                    }
                     if reply_tx_up.send(buf[..n].to_vec()).await.is_err() {
                         break;
                     }
@@ -111,6 +126,7 @@ pub async fn handle_connection(
 
     let mut expect_startup = true;
     let mut tx_status = TxStatus::Idle;
+    let mut prepared_statements: HashMap<String, String> = HashMap::new();
     let mut pending = Vec::<u8>::with_capacity(8192);
     let mut read_buf = vec![0u8; 8192];
     // For Extended Query protocol ('P' ... 'S'), buffer the batch until Sync ('S') so an injected fault
@@ -147,9 +163,14 @@ pub async fn handle_connection(
             let raw_frame = &pending[offset..offset + frame.total_wire_len];
             offset += frame.total_wire_len;
 
+            if let Some(real_tx) = TxStatus::from_byte(observed_backend_tx.load(Ordering::Relaxed))
+            {
+                tx_status = real_tx;
+            }
+
             match &frame.kind {
-                PgFrameKind::SslRequest => {
-                    // Reply 'N' (SSL decline) directly so client speaks cleartext v3 to L7 proxy
+                PgFrameKind::SslRequest | PgFrameKind::GssEncRequest => {
+                    // Reply 'N' (SSL / GSSENC decline) directly so client speaks cleartext v3 to L7 proxy
                     let _ = reply_tx.send(vec![b'N']).await;
                 }
                 PgFrameKind::SimpleQuery { sql } => {
@@ -158,34 +179,47 @@ pub async fn handle_connection(
                             .metrics
                             .faults_injected
                             .fetch_add(1, Ordering::Relaxed);
-                        if apply_fault_action(
+                        let should_close = apply_fault_action(
                             &dec.action,
                             raw_frame,
                             &mut tx_status,
                             &mut u_write,
                             &reply_tx,
                         )
-                        .await?
-                        {
+                        .await?;
+                        observed_backend_tx.store(tx_status.as_byte(), Ordering::Relaxed);
+                        if should_close {
                             close_now = true;
                             break;
                         }
                         continue;
                     }
                     update_tx_estimate(sql, &mut tx_status);
+                    observed_backend_tx.store(tx_status.as_byte(), Ordering::Relaxed);
                     state
                         .metrics
                         .frames_forwarded
                         .fetch_add(1, Ordering::Relaxed);
                     u_write.write_all(raw_frame).await?;
                 }
-                PgFrameKind::Parse { sql, .. } => {
+                PgFrameKind::Parse { statement, sql } => {
                     if !sql.is_empty() {
+                        if !statement.is_empty() {
+                            prepared_statements.insert(statement.clone(), sql.clone());
+                        }
                         extended_batch_sql = Some(sql.clone());
                     }
                     extended_batch_bytes.extend_from_slice(raw_frame);
                 }
-                PgFrameKind::Bind { .. } | PgFrameKind::Execute { .. } => {
+                PgFrameKind::Bind { statement, .. } => {
+                    if extended_batch_sql.is_none() && !statement.is_empty() {
+                        if let Some(cached_sql) = prepared_statements.get(statement) {
+                            extended_batch_sql = Some(cached_sql.clone());
+                        }
+                    }
+                    extended_batch_bytes.extend_from_slice(raw_frame);
+                }
+                PgFrameKind::Execute { .. } => {
                     extended_batch_bytes.extend_from_slice(raw_frame);
                 }
                 PgFrameKind::Other { tag } if !extended_batch_bytes.is_empty() && *tag != 'S' => {
@@ -201,21 +235,23 @@ pub async fn handle_connection(
                                 .metrics
                                 .faults_injected
                                 .fetch_add(1, Ordering::Relaxed);
-                            if apply_fault_action(
+                            let should_close = apply_fault_action(
                                 &dec.action,
                                 &batch,
                                 &mut tx_status,
                                 &mut u_write,
                                 &reply_tx,
                             )
-                            .await?
-                            {
+                            .await?;
+                            observed_backend_tx.store(tx_status.as_byte(), Ordering::Relaxed);
+                            if should_close {
                                 close_now = true;
                                 break;
                             }
                             continue;
                         }
                         update_tx_estimate(&sql_candidate, &mut tx_status);
+                        observed_backend_tx.store(tx_status.as_byte(), Ordering::Relaxed);
                     }
                     state
                         .metrics
@@ -250,6 +286,7 @@ fn update_tx_estimate(sql: &str, tx: &mut TxStatus) {
     match SqlVerb::classify(sql) {
         SqlVerb::Begin => *tx = TxStatus::InTransaction,
         SqlVerb::Commit | SqlVerb::Rollback => *tx = TxStatus::Idle,
+        SqlVerb::Savepoint if *tx == TxStatus::FailedTransaction => *tx = TxStatus::InTransaction,
         _ => {}
     }
 }

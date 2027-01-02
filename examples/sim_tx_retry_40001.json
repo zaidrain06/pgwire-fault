@@ -1,0 +1,30 @@
+{
+  "sql_statements": [
+    "BEGIN",
+    "SELECT balance FROM accounts WHERE id = 42 FOR UPDATE",
+    "UPDATE accounts SET balance = balance - 100 WHERE id = 42",
+    "COMMIT"
+  ],
+  "policy": {
+    "rules": [
+      {
+        "id": "SERIALIZATION-40001-ONCE",
+        "enabled": true,
+        "sql_contains": "UPDATE accounts",
+        "target_verb": "update",
+        "every_n": 1,
+        "max_fires": 1,
+        "action": {
+          "type": "pg_error",
+          "sqlstate": "40001",
+          "severity": "ERROR",
+          "message": "could not serialize access due to concurrent update",
+          "close_after": false
+        }
+      }
+    ]
+  },
+  "strategy": "tx_aware_exponential_retry",
+  "max_retries": 3,
+  "base_backoff_ms": 25
+}

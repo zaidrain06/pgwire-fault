@@ -38,3 +38,8 @@ jobs:
           REAL_PG16_PORT: '55439'
         run: cargo test --workspace -- --nocapture
       - run: cargo build --release -p pgwire-fault-wasm --target wasm32-unknown-unknown
+      - name: Test Composite GitHub Action (Pool Retry SARIF Gate)
+        uses: ./
+        with:
+          config-file: examples/sim_tx_retry_40001.json
+          sarif-file: /tmp/pgwire-fault.sarif

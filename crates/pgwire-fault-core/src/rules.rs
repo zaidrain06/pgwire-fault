@@ -8,6 +8,7 @@ pub enum SqlVerb {
     Begin,
     Commit,
     Rollback,
+    Savepoint,
     Select,
     SelectForUpdate,
     Insert,
@@ -27,7 +28,14 @@ impl SqlVerb {
         match first {
             "BEGIN" | "START" => Self::Begin,
             "COMMIT" | "END" => Self::Commit,
-            "ROLLBACK" | "ABORT" => Self::Rollback,
+            "ROLLBACK" | "ABORT" => {
+                if upper.contains("TO SAVEPOINT") || upper.starts_with("ROLLBACK TO ") {
+                    Self::Savepoint
+                } else {
+                    Self::Rollback
+                }
+            }
+            "SAVEPOINT" | "RELEASE" => Self::Savepoint,
             "SELECT" => {
                 if upper.contains("FOR UPDATE")
                     || upper.contains("FOR NO KEY UPDATE")

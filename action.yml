@@ -1,0 +1,101 @@
+name: 'pgwire-fault - PostgreSQL L7 Wire Chaos & Pool Retry Gate'
+description: 'Simulate or gate PostgreSQL v3 connection-pool retry resilience against SQLSTATE 40001/40P01/57P01 & mid-COMMIT drops with SARIF 2.1.0.'
+author: 'Omer Said Yagmur (zaidrain06)'
+branding:
+  icon: 'zap'
+  color: 'blue'
+
+inputs:
+  config-file:
+    description: 'Path to pgwire-fault JSON workload & chaos simulation config'
+    required: true
+  format:
+    description: 'Output format (text, json, sarif)'
+    required: false
+    default: 'text'
+  sarif-file:
+    description: 'Optional file path to emit SARIF 2.1.0 output'
+    required: false
+    default: ''
+  version:
+    description: 'Release version tag (vX.Y.Z or latest)'
+    required: false
+    default: 'v0.2.0'
+
+outputs:
+  exit-code:
+    description: 'Exit code of pgwire-fault simulate'
+    value: ${{ steps.run.outputs.exit_code }}
+  sarif-file:
+    description: 'Generated SARIF 2.1.0 path'
+    value: ${{ steps.run.outputs.sarif_file }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install pgwire-fault
+      shell: bash
+      run: |
+        RAW_OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+        ARCH=$(uname -m)
+        BIN_NAME="pgwire-fault"
+        ASSET=""
+        case "$RAW_OS" in
+          linux*)
+            if [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "amd64" ]; then
+              ASSET="pgwire-fault-linux-amd64"
+            fi
+            ;;
+          darwin*)
+            if [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then
+              ASSET="pgwire-fault-darwin-arm64"
+            fi
+            ;;
+          mingw*|msys*|cygwin*)
+            ASSET="pgwire-fault-windows-amd64.exe"
+            BIN_NAME="pgwire-fault.exe"
+            ;;
+        esac
+
+        VER="${{ inputs.version }}"
+        BIN_DIR="$RUNNER_TEMP/pgwire-fault-bin"
+        mkdir -p "$BIN_DIR"
+
+        DOWNLOADED=0
+        if [ -n "$ASSET" ]; then
+          if [ "$VER" = "latest" ]; then
+            URL="https://github.com/zaidrain06/pgwire-fault/releases/latest/download/${ASSET}"
+          else
+            URL="https://github.com/zaidrain06/pgwire-fault/releases/download/${VER}/${ASSET}"
+          fi
+          if curl -fsSL "$URL" -o "$BIN_DIR/$BIN_NAME"; then
+            chmod +x "$BIN_DIR/$BIN_NAME" || true
+            DOWNLOADED=1
+          fi
+        fi
+
+        if [ "$DOWNLOADED" -eq 0 ]; then
+          cargo build --release --manifest-path "${{ github.action_path }}/Cargo.toml" -p pgwire-fault
+          cp "${{ github.action_path }}/target/release/$BIN_NAME" "$BIN_DIR/$BIN_NAME"
+        fi
+        echo "$BIN_DIR" >> "$GITHUB_PATH"
+
+    - name: Run pgwire-fault simulate
+      id: run
+      shell: bash
+      env:
+        INPUT_CFG: ${{ inputs.config-file }}
+        INPUT_FMT: ${{ inputs.format }}
+        INPUT_SARIF: ${{ inputs.sarif-file }}
+      run: |
+        ARGS=("simulate" "--config" "$INPUT_CFG" "--format" "$INPUT_FMT")
+        if [ -n "$INPUT_SARIF" ]; then
+          ARGS+=("--sarif-out" "$INPUT_SARIF")
+        fi
+        set +e
+        pgwire-fault "${ARGS[@]}"
+        CODE=$?
+        set -e
+        echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
+        echo "sarif_file=$INPUT_SARIF" >> "$GITHUB_OUTPUT"
+        exit $CODE

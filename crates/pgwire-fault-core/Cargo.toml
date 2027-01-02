@@ -8,6 +8,7 @@ description = "Deterministic PostgreSQL v3 wire protocol codec, SQLSTATE fault i
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 proptest = "1.5"

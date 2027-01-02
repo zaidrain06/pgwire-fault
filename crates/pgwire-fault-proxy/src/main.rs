@@ -1,5 +1,5 @@
 use pgwire_fault::{serve_proxy, SharedRuleState};
-use pgwire_fault_core::{simulate_workload, FaultPolicy, SimulationConfig};
+use pgwire_fault_core::{simulate_workload, simulation_to_sarif, FaultPolicy, SimulationConfig};
 use std::env;
 use std::fs;
 use std::process;
@@ -10,7 +10,7 @@ fn print_usage() {
         "pgwire-fault v{} - PostgreSQL L7 pgwire v3 Chaos & SQLSTATE Fault-Injection Proxy\n\
          Usage:\n  \
            pgwire-fault proxy --listen 127.0.0.1:6543 --upstream 127.0.0.1:5432 --policy policy.json\n  \
-           pgwire-fault simulate --config sim.json",
+           pgwire-fault simulate --config sim.json [--format json|sarif|text] [--sarif-out results.sarif]",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -30,13 +30,24 @@ async fn main() {
     match args[0].as_str() {
         "simulate" => {
             let mut cfg_path = String::new();
+            let mut format = "json".to_string();
+            let mut sarif_out: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
-                if args[i] == "--config" && i + 1 < args.len() {
-                    cfg_path = args[i + 1].clone();
-                    i += 2;
-                } else {
-                    i += 1;
+                match args[i].as_str() {
+                    "--config" if i + 1 < args.len() => {
+                        cfg_path = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--format" if i + 1 < args.len() => {
+                        format = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--sarif-out" if i + 1 < args.len() => {
+                        sarif_out = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    _ => i += 1,
                 }
             }
             if cfg_path.is_empty() {
@@ -52,7 +63,37 @@ async fn main() {
                 process::exit(1);
             });
             let rep = simulate_workload(&cfg);
-            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+            if let Some(ref spath) = sarif_out {
+                let sarif_doc =
+                    serde_json::to_string_pretty(&simulation_to_sarif(&rep, &cfg_path)).unwrap();
+                if let Err(e) = fs::write(spath, format!("{sarif_doc}\n")) {
+                    eprintln!("Failed to write SARIF file {}: {}", spath, e);
+                    process::exit(2);
+                }
+            }
+            match format.as_str() {
+                "sarif" => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&simulation_to_sarif(&rep, &cfg_path))
+                            .unwrap()
+                    );
+                }
+                "text" => {
+                    println!(
+                        "pgwire-fault v{} | succeeded={} | faults={} | retries={} | latency={}ms | outcome={}",
+                        env!("CARGO_PKG_VERSION"),
+                        rep.succeeded,
+                        rep.faults_triggered,
+                        rep.retries_performed,
+                        rep.total_latency_ms,
+                        rep.outcome
+                    );
+                }
+                _ => {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                }
+            }
             if !rep.succeeded {
                 process::exit(1);
             }
