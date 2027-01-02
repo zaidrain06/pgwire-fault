@@ -15,29 +15,46 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            use_zigbuild: false
             asset: pgwire-fault-linux-amd64
-          - os: macos-latest
+            ext: ""
+          - os: ubuntu-latest
             target: aarch64-apple-darwin
+            use_zigbuild: true
             asset: pgwire-fault-darwin-arm64
+            ext: ""
+          - os: ubuntu-latest
+            target: x86_64-apple-darwin
+            use_zigbuild: true
+            asset: pgwire-fault-darwin-amd64
+            ext: ""
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            use_zigbuild: false
             asset: pgwire-fault-windows-amd64.exe
+            ext: ".exe"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - run: cargo build --release -p pgwire-fault --target ${{ matrix.target }}
-      - name: Package Binary
+      - name: Build Release Binary
         shell: bash
         run: |
-          mkdir -p dist
-          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
-            cp "target/${{ matrix.target }}/release/pgwire-fault.exe" "dist/${{ matrix.asset }}"
+          if [[ "${{ matrix.use_zigbuild }}" == "true" ]]; then
+            python3 -m pip install --quiet ziglang
+            TMP_ZB=$(mktemp -d)
+            curl -fsSL https://github.com/rust-cross/cargo-zigbuild/releases/latest/download/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz | tar -xJ -C "$TMP_ZB"
+            find "$TMP_ZB" -name "cargo-zigbuild" -exec cp {} "$HOME/.cargo/bin/cargo-zigbuild" \;
+            chmod +x "$HOME/.cargo/bin/cargo-zigbuild"
+            rm -rf "$TMP_ZB"
+            cargo zigbuild --release -p pgwire-fault --target ${{ matrix.target }}
           else
-            cp "target/${{ matrix.target }}/release/pgwire-fault" "dist/${{ matrix.asset }}"
+            cargo build --release -p pgwire-fault --target ${{ matrix.target }}
           fi
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/pgwire-fault${{ matrix.ext }}" "dist/${{ matrix.asset }}"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
